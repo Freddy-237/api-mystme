@@ -5,7 +5,6 @@ const request = require('supertest');
 
 const app = require('../src/app');
 const pool = require('../src/config/database');
-const { WEB_MESSAGE_LIMIT } = require('../src/config/webTrial');
 
 let ipCounter = 0;
 const nextIp = () => `203.0.113.${(ipCounter++ % 200) + 20}`;
@@ -77,34 +76,21 @@ test('owner only sees a conversation after the first message', async () => {
   assert.equal(typeof conv.started_at, 'string');
 });
 
-test('web message limit is enforced by the server', async () => {
+test('a web visitor has no message limit', async () => {
   const owner = await init();
   const visitor = await init('web');
   const { conversationId } = await openConversation(owner, visitor);
 
-  for (let i = 0; i < WEB_MESSAGE_LIMIT; i += 1) {
+  for (let i = 0; i < 10; i += 1) {
     await request(app)
       .post('/message')
       .set(auth(visitor.token))
       .send({ conversationId, content: `msg ${i}` })
       .expect(201);
   }
-  const blocked = await request(app)
-    .post('/message')
-    .set(auth(visitor.token))
-    .send({ conversationId, content: 'one too many' })
-    .expect(403);
-  assert.equal(blocked.body.code, 'WEB_MESSAGE_LIMIT');
-
-  // The app user is never limited.
-  await request(app)
-    .post('/message')
-    .set(auth(owner.token))
-    .send({ conversationId, content: 'réponse' })
-    .expect(201);
 });
 
-test('web identity is read-only after its window, but can still read', async () => {
+test('the 7 days count per conversation, from its first message', async () => {
   const owner = await init();
   const visitor = await init('web');
   const { conversationId } = await openConversation(owner, visitor);
@@ -114,19 +100,37 @@ test('web identity is read-only after its window, but can still read', async () 
     .send({ conversationId, content: 'avant' })
     .expect(201);
 
-  await pool.query(
-    "UPDATE users SET web_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
-    [visitor.user.id],
+  // The first message pushed the identity's window to started_at + 7 days.
+  const { rows: [u] } = await pool.query(
+    `SELECT web_expires_at > c.started_at + INTERVAL '6 days' AS extended
+       FROM users, conversations c WHERE users.id = $1 AND c.id = $2`,
+    [visitor.user.id, conversationId],
   );
+  assert.equal(u.extended, true);
 
+  // 8 days later: this conversation is blocked on the web, but can be read.
+  await pool.query(
+    "UPDATE conversations SET started_at = NOW() - INTERVAL '8 days' WHERE id = $1",
+    [conversationId],
+  );
   const res = await request(app)
     .post('/message')
     .set(auth(visitor.token))
     .send({ conversationId, content: 'après' })
     .expect(403);
   assert.equal(res.body.code, 'WEB_TRIAL_EXPIRED');
-
   await request(app).get(`/message/${conversationId}`).set(auth(visitor.token)).expect(200);
-  const me = await request(app).get('/identity/me').set(auth(visitor.token)).expect(200);
-  assert.equal(me.body.web_locked, true);
+
+  // A new link still works for the same old visitor.
+  await pool.query(
+    "UPDATE users SET web_expires_at = NOW() - INTERVAL '1 day' WHERE id = $1",
+    [visitor.user.id],
+  );
+  const other = await init();
+  const second = await openConversation(other, visitor);
+  await request(app)
+    .post('/message')
+    .set(auth(visitor.token))
+    .send({ conversationId: second.conversationId, content: 'nouveau lien' })
+    .expect(201);
 });
