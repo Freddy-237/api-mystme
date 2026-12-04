@@ -4,7 +4,6 @@ const assert = require('node:assert/strict');
 
 const identityRepository = require('../src/modules/identity/identity.repository');
 const conversationRepository = require('../src/modules/conversation/conversation.repository');
-const messageRepository = require('../src/modules/message/message.repository');
 const linkRepository = require('../src/modules/link/link.repository');
 const identityService = require('../src/modules/identity/identity.service');
 const messageService = require('../src/modules/message/message.service');
@@ -23,10 +22,9 @@ const stub = (t, target, overrides) => {
 
 const conv = { id: 'conv-1', owner_id: 'owner', anonymous_id: 'anon', status: 'active' };
 
-const stubWriter = (t, sender, sentCount = 0) => {
-  stub(t, conversationRepository, { findById: async () => conv });
+const stubWriter = (t, sender, startedAt = null) => {
+  stub(t, conversationRepository, { findById: async () => ({ ...conv, started_at: startedAt }) });
   stub(t, identityRepository, { findAccessStateById: async () => sender });
-  stub(t, messageRepository, { countBySenderInConversation: async () => sentCount });
 };
 
 // ── Identity creation ─────────────────────────────────────────────────────
@@ -60,32 +58,37 @@ test('locked web identity: purge date = expiry + 30 days', () => {
 
 // ── Write rules ───────────────────────────────────────────────────────────
 test('app users can write in old conversations (no conversation expiry)', async (t) => {
-  stubWriter(t, { origin: 'app', web_expires_at: null }, 999);
-  stub(t, conversationRepository, {
-    findById: async () => ({ ...conv, started_at: new Date(Date.now() - 365 * DAY) }),
-  });
+  stubWriter(t, { origin: 'app', web_expires_at: null }, new Date(Date.now() - 365 * DAY));
   await messageService.assertConversationWritable('conv-1', 'anon');
 });
 
-test('web user within 7 days and under the limit can write', async (t) => {
-  stubWriter(t, { origin: 'web', web_expires_at: new Date(Date.now() + DAY) }, 0);
+test('web user can send the first message even with an old identity', async (t) => {
+  // Identity created long ago: its own date no longer matters.
+  stubWriter(t, { origin: 'web', web_expires_at: new Date(Date.now() - 30 * DAY) }, null);
   await messageService.assertConversationWritable('conv-1', 'anon');
 });
 
-test('web user after 7 days is read-only (WEB_TRIAL_EXPIRED)', async (t) => {
-  stubWriter(t, { origin: 'web', web_expires_at: new Date(Date.now() - 1000) }, 0);
+test('web user writes freely during the 7 days after the first message', async (t) => {
+  stubWriter(t, { origin: 'web', web_expires_at: new Date(Date.now() + DAY) }, new Date(Date.now() - 6 * DAY));
+  await messageService.assertConversationWritable('conv-1', 'anon');
+});
+
+test('web user is blocked 7 days after the first message (WEB_TRIAL_EXPIRED)', async (t) => {
+  stubWriter(t, { origin: 'web', web_expires_at: new Date(Date.now() + DAY) }, new Date(Date.now() - 7 * DAY - 1000));
   await assert.rejects(
     messageService.assertConversationWritable('conv-1', 'anon'),
     (err) => err.statusCode === 403 && err.code === 'WEB_TRIAL_EXPIRED',
   );
 });
 
-test('web message limit is enforced server-side (WEB_MESSAGE_LIMIT)', async (t) => {
-  stubWriter(t, { origin: 'web', web_expires_at: new Date(Date.now() + DAY) }, webTrial.WEB_MESSAGE_LIMIT);
-  await assert.rejects(
-    messageService.assertConversationWritable('conv-1', 'anon'),
-    (err) => err.statusCode === 403 && err.code === 'WEB_MESSAGE_LIMIT',
-  );
+test('conversation web window helpers', () => {
+  const started = new Date('2026-12-01T10:00:00Z');
+  assert.equal(webTrial.conversationWebExpiresAt({ started_at: started }).toISOString(), '2026-12-08T10:00:00.000Z');
+  assert.equal(webTrial.conversationWebExpiresAt({ started_at: null }), null);
+  const web = { origin: 'web' };
+  assert.equal(webTrial.isConversationWebLocked({ started_at: started }, web, new Date('2026-12-08T09:59:00Z')), false);
+  assert.equal(webTrial.isConversationWebLocked({ started_at: started }, web, new Date('2026-12-08T10:00:00Z')), true);
+  assert.equal(webTrial.isConversationWebLocked({ started_at: started }, { origin: 'app' }, new Date('2027-01-01')), false);
 });
 
 test('blocked conversation exposes CONVERSATION_BLOCKED', async (t) => {

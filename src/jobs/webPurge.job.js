@@ -1,9 +1,10 @@
 /**
  * Purge of expired web (PWA) identities.
  *
- * A web identity can write for WEB_TRIAL_DAYS, is then read-only for
- * WEB_LOCK_DAYS, and after that it is erased here together with its
- * conversations, messages and media — exactly like an account deletion.
+ * A web identity writes in each conversation for WEB_TRIAL_DAYS after its
+ * first message (users.web_expires_at = end of its last window). WEB_LOCK_DAYS
+ * after that, it is erased here together with its conversations, messages
+ * and media — exactly like an account deletion.
  * App identities are never purged.
  */
 const withTransaction = require('../utils/withTransaction');

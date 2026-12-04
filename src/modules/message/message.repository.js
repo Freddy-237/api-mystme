@@ -1,6 +1,7 @@
 const pool = require('../../config/database');
 const conversationRepository = require('../conversation/conversation.repository');
 const withTransaction = require('../../utils/withTransaction');
+const { WEB_TRIAL_DAYS } = require('../../config/webTrial');
 
 const baseSelect = `
   SELECT
@@ -62,6 +63,25 @@ const findById = async (messageId, queryable = pool) => {
   return result.rows[0];
 };
 
+/**
+ * A conversation's first message opens a 7-day web window for it. Keep
+ * users.web_expires_at at the end of the visitor's LAST window, so the purge
+ * job (web_expires_at + 30 days) never erases a web identity that still has
+ * a conversation open. App identities are untouched (origin filter).
+ */
+const extendWebWindow = async (conversation, queryable = pool) => {
+  if (!conversation.anonymous_id || !conversation.started_at) return;
+  await execute(
+    queryable,
+    `UPDATE users
+        SET web_expires_at = GREATEST(
+              COALESCE(web_expires_at, $2::timestamp),
+              $2::timestamp + ($3 * INTERVAL '1 day'))
+      WHERE id = $1 AND origin = 'web'`,
+    [conversation.anonymous_id, conversation.started_at, WEB_TRIAL_DAYS],
+  );
+};
+
 const createMessageWithConversationState = async (msg) => {
   return withTransaction(async (client) => {
     const message = await createMessage(msg, client);
@@ -76,6 +96,9 @@ const createMessageWithConversationState = async (msg) => {
       [msg.conversation_id],
     );
     const activatedConversation = await conversationRepository.setStartedAt(msg.conversation_id, client);
+    if (activatedConversation) {
+      await extendWebWindow(activatedConversation, client);
+    }
     return {
       message,
       activatedConversation: activatedConversation || null,
@@ -115,21 +138,6 @@ const markRead = async (conversationId, recipientId) => {
        AND is_read = FALSE`,
     [conversationId, recipientId]
   );
-};
-
-/**
- * Messages a user ever sent in a conversation (deleted ones included, so
- * deleting messages cannot be used to get around the web message limit).
- */
-const countBySenderInConversation = async (conversationId, senderId, queryable = pool) => {
-  const result = await execute(
-    queryable,
-    `SELECT COUNT(*)::int AS count
-       FROM messages
-      WHERE conversation_id = $1 AND sender_id = $2`,
-    [conversationId, senderId],
-  );
-  return Number(result.rows[0]?.count || 0);
 };
 
 const hideMessageForUser = async (messageId, userId) => {
@@ -207,7 +215,6 @@ module.exports = {
   hasPendingReport,
   clearMedia,
   markRead,
-  countBySenderInConversation,
   hideMessageForUser,
   unhideMessageForUser,
   searchByConversation,

@@ -2,11 +2,7 @@ const { randomUUID: uuidv4 } = require('crypto');
 const messageRepository = require('./message.repository');
 const conversationRepository = require('../conversation/conversation.repository');
 const identityRepository = require('../identity/identity.repository');
-const {
-  ORIGINS,
-  WEB_MESSAGE_LIMIT,
-  isWebLocked,
-} = require('../../config/webTrial');
+const { isConversationWebLocked } = require('../../config/webTrial');
 const AppError = require('../../utils/AppError');
 const logger = require('../../utils/logger');
 const { messageForViewer } = require('../../utils/participantMask');
@@ -79,27 +75,16 @@ const assertConversationWritable = async (conversationId, senderId) => {
     throw new AppError('Conversation bloquée', 403, 'CONVERSATION_BLOCKED');
   }
 
-  // Conversations never expire. Only web (PWA) identities are restricted:
-  // read-only after their 7-day window, and capped in messages per
-  // conversation — both enforced here so no client can bypass them.
+  // Conversations never expire for app users. A web (PWA) visitor writes in
+  // a conversation for 7 days after its first message, then has to continue
+  // in the app — enforced here so no client can bypass it.
   const sender = await identityRepository.findAccessStateById(senderId);
-  if (sender?.origin === ORIGINS.WEB) {
-    if (isWebLocked(sender)) {
-      throw new AppError(
-        'Ta période web est terminée. Télécharge l\'app pour continuer la conversation.',
-        403,
-        'WEB_TRIAL_EXPIRED',
-      );
-    }
-
-    const sentCount = await messageRepository.countBySenderInConversation(conversationId, senderId);
-    if (sentCount >= WEB_MESSAGE_LIMIT) {
-      throw new AppError(
-        'Limite de messages web atteinte. Télécharge l\'app pour continuer.',
-        403,
-        'WEB_MESSAGE_LIMIT',
-      );
-    }
+  if (isConversationWebLocked(conv, sender)) {
+    throw new AppError(
+      'Les 7 jours de discussion sur le site sont terminés. Télécharge l\'app pour continuer la conversation.',
+      403,
+      'WEB_TRIAL_EXPIRED',
+    );
   }
 
   logger.info({ conversationId, senderId }, 'assertConversationWritable:ok');

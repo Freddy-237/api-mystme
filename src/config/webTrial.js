@@ -1,18 +1,19 @@
 /**
- * Web (PWA) identity rules — the PWA is a funnel towards the mobile app:
- *   - a web identity can write for WEB_TRIAL_DAYS after creation;
- *   - then it is LOCKED (read-only, "install the app") for WEB_LOCK_DAYS;
- *   - then it becomes eligible for purge (handled by the deletion job).
+ * Web (PWA) identity rules — the PWA is a way in, the app is where
+ * conversations continue for good:
+ *   - a web visitor can write in a conversation for WEB_TRIAL_DAYS after its
+ *     first message; each conversation has its own window, so opening a new
+ *     link always works;
+ *   - after that the conversation is blocked on the web ("install the app");
+ *   - a web identity is purged WEB_LOCK_DAYS after the end of its last
+ *     window (users.web_expires_at always holds that end, see
+ *     extendWebWindow in message.repository).
  * App identities never expire.
  */
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const WEB_TRIAL_DAYS = 7;
 const WEB_LOCK_DAYS = 30;
-const WEB_MESSAGE_LIMIT = Math.max(
-  1,
-  parseInt(process.env.WEB_MESSAGE_LIMIT || '6', 10) || 6,
-);
 
 const ORIGINS = Object.freeze({ WEB: 'web', APP: 'app' });
 
@@ -22,18 +23,33 @@ const computeWebExpiresAt = (createdAt = new Date()) =>
 const computeWebPurgeAt = (webExpiresAt) =>
   webExpiresAt ? new Date(new Date(webExpiresAt).getTime() + WEB_LOCK_DAYS * DAY_MS) : null;
 
-/** True when a web identity's write window is over. App identities: never. */
+/** True when every write window of a web identity is over. App identities: never. */
 const isWebLocked = (user, now = new Date()) => {
   if (!user || user.origin !== ORIGINS.WEB || !user.web_expires_at) return false;
   return now.getTime() >= new Date(user.web_expires_at).getTime();
 };
 
+/** End of the web write window of a conversation (null before its first message). */
+const conversationWebExpiresAt = (conversation) =>
+  conversation?.started_at ? computeWebExpiresAt(conversation.started_at) : null;
+
+/**
+ * True when `user` may no longer write in `conversation` from the web.
+ * App identities: never. A conversation not started yet: never (first message).
+ */
+const isConversationWebLocked = (conversation, user, now = new Date()) => {
+  if (!user || user.origin !== ORIGINS.WEB) return false;
+  const expiresAt = conversationWebExpiresAt(conversation);
+  return expiresAt !== null && now.getTime() >= expiresAt.getTime();
+};
+
 module.exports = {
   WEB_TRIAL_DAYS,
   WEB_LOCK_DAYS,
-  WEB_MESSAGE_LIMIT,
   ORIGINS,
   computeWebExpiresAt,
   computeWebPurgeAt,
   isWebLocked,
+  conversationWebExpiresAt,
+  isConversationWebLocked,
 };
